@@ -19,6 +19,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **iDealwine scraper** — the Sylius JWT expires after 300 s; an `httpx.Auth` flow now re-authenticates on 401 and replays the request. (Prices are still unavailable: the variant endpoint now answers 403.)
 - **Belgium Wine Watchers scraper** — new card markup (title, producer, VAT-inclusive regular price), relative links, and a guard that stops when the site repeats the same page for every `?page=N` (previously looped forever).
 - **`dedupe-wines.mjs` / `merge-vin-de-france-ghosts.mjs`** — merging two wines now also re-points `staging_rating_candidates`, `ai_wine_notes` and `tasting_session_wines`, and drops the derived `wine_similarity` rows of the deleted wine. Previously ~5,000 staged ratings were left pointing at deleted wines after a cleanup run.
+- **Add-on / Docker build** — `next build` opens a fresh SQLite file from several page-data workers at once; the losers of the WAL switch got `SQLITE_BUSY` and the whole image build failed (~7 % of runs when reproduced on the Pi). `db/index.ts` now tolerates that one error.
+- **selectolax pinned `<1.0`** — 1.0 removed `selectolax.parser.HTMLParser`; with the old `>=0.3` constraint a fresh install made every scraper report "missing dependencies" and broke CI.
+- `scripts/restore.sh` — integrity check no longer pipes into `grep -q` under `pipefail` (shellcheck SC2337).
 
 ### Changed
 - Millésima and Vente-à-la-Propriété scrapers wait a random interval between requests instead of a fixed one.

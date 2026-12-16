@@ -17,7 +17,15 @@ declare global {
 
 if (!globalThis.__achillesSqlite) {
   const sqlite = new Database(dbPath);
-  sqlite.pragma("journal_mode = WAL");
+  // `next build` collects page data in several worker processes that all open a
+  // brand-new DB at once; switching it to WAL needs an exclusive lock, so the
+  // losers get SQLITE_BUSY immediately (no busy-timeout wait). WAL mode is stored
+  // in the file, so the winner's switch is enough.
+  try {
+    sqlite.pragma("journal_mode = WAL");
+  } catch (err) {
+    if ((err as { code?: string }).code !== "SQLITE_BUSY") throw err;
+  }
   sqlite.pragma("synchronous = NORMAL");
   sqlite.pragma("cache_size = -64000");
   sqlite.pragma("foreign_keys = ON");

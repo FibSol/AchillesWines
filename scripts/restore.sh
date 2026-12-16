@@ -33,7 +33,7 @@ printf '%s' "${ACHILLES_GPG_PASSPHRASE}" \
         --decrypt --output "${TMP}" "${ENC_SRC}"
 
 # Sanity-check it really is a SQLite db before clobbering anything.
-if ! sqlite3 "${TMP}" 'PRAGMA integrity_check;' | grep -q '^ok$'; then
+if [ "$(sqlite3 "${TMP}" 'PRAGMA integrity_check;')" != "ok" ]; then
   echo "integrity check failed — refusing to install" >&2
   exit 1
 fi

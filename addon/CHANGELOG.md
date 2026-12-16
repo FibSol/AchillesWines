@@ -5,6 +5,8 @@
 - Scrapers repaired after site changes: Millésima (FR + BE), Vente-à-la-Propriété, Belgium Wine Watchers; iDealwine login now renews its token mid-run
 - Millésima and Vente-à-la-Propriété wait a random interval between pages
 - Merging duplicate wines no longer orphans their staged ratings
+- Add-on build no longer fails at random with `SqliteError: database is locked`
+- Scraper pinned to selectolax < 1.0 (1.0 removed the parser every scraper imports)
 
 ## 1.5.0 — 2026-07-04
 
