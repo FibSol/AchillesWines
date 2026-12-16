@@ -5,9 +5,9 @@ ventealapropriete.com scraper — flash-sale price ingestion via Algolia.
 Vente à la Propriété is a French flash-sale wine platform.  Prices are
 only visible to authenticated members.  This scraper:
 
-  1. POSTs to /api/auth/login (Nuxt server-side auth).
-  2. Fetches /compte to extract the authenticated Algolia API key from the
-     embedded __NUXT_DATA__ JSON.
+  1. POSTs to /api/auth/login (Nuxt server-side auth; 204 + session cookie).
+  2. Reads the authenticated Algolia API key from /api/_auth/session
+     (fallback: the __NUXT_DATA__ JSON embedded in /compte).
   3. Queries the private Algolia index "ventes_prod_valap_nuxt_prive_fr"
      filtered to `typeProduit:vin AND pays:France` — ~700 active wine
      products per scrape cycle, all priced.
@@ -18,6 +18,7 @@ No browser / Playwright required — pure httpx + selectolax.
 import hashlib
 import json
 import logging
+import random
 import re
 import time
 import uuid
@@ -44,6 +45,7 @@ _USER_AGENT = (
 
 _BASE = "https://www.ventealapropriete.com"
 _LOGIN_URL = f"{_BASE}/api/auth/login"
+_SESSION_URL = f"{_BASE}/api/_auth/session"
 _PROFILE_URL = f"{_BASE}/compte"
 _ALGOLIA_APP_ID = "GQC1D7S33F"
 _ALGOLIA_INDEX = "ventes_prod_valap_nuxt_prive_fr"
@@ -72,6 +74,24 @@ _COLOR_MAP = {
     "fortifie": "fortified",
     "orange": "orange",
 }
+
+
+_FORMAT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*cl\s*$", re.IGNORECASE)
+
+
+def _is_standard_bottle(ligne3: str) -> bool:
+    """True unless ligne3 ends with an explicit non-75 cl format (magnum, half…).
+
+    ligne3 looks like "France - Bordeaux - Rouge - 2022 - 75 cl". dim_wine and
+    the wine_key carry no format, so other sizes would be staged as 75 cl prices.
+    """
+    m = _FORMAT_RE.search(ligne3 or "")
+    return m is None or float(m.group(1).replace(",", ".")) == 75.0
+
+
+def _human_pause(low: float, high: float) -> None:
+    """Sleep a random duration so requests are not evenly spaced."""
+    time.sleep(random.uniform(low, high))
 
 
 def _map_color(raw: str) -> str:
@@ -207,13 +227,34 @@ def _ensure_wine(
         return False
 
 
+def _valid_algolia_key(key: object) -> Optional[str]:
+    return key if isinstance(key, str) and len(key) > 20 else None
+
+
 def _get_algolia_key(client: "httpx.Client") -> Optional[str]:
     """
-    Fetch /compte and extract the authenticated Algolia API key from the
-    embedded Nuxt 3 __NUXT_DATA__ SSR payload.
+    Return the authenticated Algolia API key for the logged-in session.
+
+    Primary: GET /api/_auth/session, which returns the session as JSON
+    ({"user", "algoliaKey", "algoliaKeyExp", "accessToken", …}).
+    Fallback: the same session dict embedded in the Nuxt 3 __NUXT_DATA__
+    SSR payload of /compte (its index in the payload is not stable).
 
     Returns None if login was not recognised or key is absent.
     """
+    try:
+        resp = client.get(
+            _SESSION_URL,
+            headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            key = _valid_algolia_key(resp.json().get("algoliaKey"))
+            if key:
+                return key
+    except Exception as exc:
+        _logger.warning("Failed to read %s: %s", _SESSION_URL, exc)
+
     try:
         resp = client.get(
             _PROFILE_URL,
@@ -239,27 +280,19 @@ def _get_algolia_key(client: "httpx.Client") -> Optional[str]:
     except Exception:
         return None
 
-    def resolve(v: object, _seen: Optional[set] = None) -> object:
-        if _seen is None:
-            _seen = set()
-        while isinstance(v, int) and v not in _seen:
-            _seen.add(v)
-            if v < len(data):
-                v = data[v]
-            else:
-                break
-        return v
-
-    # data[12] = session dict with keys 'user', 'algoliaKey', 'accessToken', …
-    if len(data) <= 12 or not isinstance(data[12], dict):
+    if not isinstance(data, list):
         return None
 
-    algolia_key_idx = data[12].get("algoliaKey")
-    if algolia_key_idx is None:
-        return None
-
-    key = resolve(algolia_key_idx)
-    return key if isinstance(key, str) and len(key) > 20 else None
+    # The session dict ('user', 'algoliaKey', 'accessToken', …) holds an index
+    # into the payload array; its own position moves between site releases.
+    for entry in data:
+        if isinstance(entry, dict) and "algoliaKey" in entry:
+            idx = entry["algoliaKey"]
+            if isinstance(idx, int) and 0 <= idx < len(data):
+                key = _valid_algolia_key(data[idx])
+                if key:
+                    return key
+    return None
 
 
 class VenteALaPropieteScraper(BaseScraper):
@@ -338,7 +371,9 @@ class VenteALaPropieteScraper(BaseScraper):
                         "Referer": f"{_BASE}/fr/connexion",
                     },
                 )
-                if login_resp.status_code != 200:
+                # The endpoint answers 204 No Content + a nuxt-auth-session
+                # cookie on success (it used to answer 200).
+                if login_resp.status_code not in (200, 204):
                     result.error = (
                         f"Login failed: HTTP {login_resp.status_code}"
                     )
@@ -353,6 +388,7 @@ class VenteALaPropieteScraper(BaseScraper):
                 return result
 
             _logger.info("Login OK for %s", username)
+            _human_pause(1.5, 4.0)
 
             # ── Step 2: get authenticated Algolia key ─────────────────────
             algolia_key = _get_algolia_key(client)
@@ -369,6 +405,7 @@ class VenteALaPropieteScraper(BaseScraper):
                 return result
 
             _logger.info("Got Algolia key (len=%d)", len(algolia_key))
+            _human_pause(1.0, 3.0)
 
         # ── Step 3: query Algolia (outside httpx session — different host) ──
         algolia_headers = {
@@ -450,6 +487,14 @@ class VenteALaPropieteScraper(BaseScraper):
 
                     # Skip sold-out products
                     if hit.get("produitEpuise"):
+                        result.rows_skipped_unchanged += 1
+                        continue
+
+                    # Skip en-primeur offers (futures price, and ligne1 is the
+                    # appellation rather than the estate) and non-75 cl formats.
+                    if hit.get("typeVente") == "primeur" or not _is_standard_bottle(
+                        hit.get("ligne3") or ""
+                    ):
                         result.rows_skipped_unchanged += 1
                         continue
 
@@ -605,6 +650,6 @@ class VenteALaPropieteScraper(BaseScraper):
                     break
 
                 page += 1
-                time.sleep(0.5)
+                _human_pause(2.0, 6.0)
 
         return result

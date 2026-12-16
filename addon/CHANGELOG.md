@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.1 — 2026-12-16
+
+- Scrapers repaired after site changes: Millésima (FR + BE), Vente-à-la-Propriété, Belgium Wine Watchers; iDealwine login now renews its token mid-run
+- Millésima and Vente-à-la-Propriété wait a random interval between pages
+- Merging duplicate wines no longer orphans their staged ratings
+
 ## 1.5.0 — 2026-07-04
 
 - Saved tastings: save a flight, rate each wine (/100) and remove all tasted bottles from the cellar in one click (#48)

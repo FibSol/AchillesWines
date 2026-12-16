@@ -64,6 +64,15 @@ const stmts = {
   reptCellCon:  db.prepare('UPDATE cellar_consumption    SET wine_key = ? WHERE wine_key = ?'),
   reptStaging:  db.prepare('UPDATE OR IGNORE staging_price_candidates SET wine_key = ? WHERE wine_key = ?'),
   delStaging:   db.prepare('DELETE FROM staging_price_candidates WHERE wine_key = ?'),
+  // Tables that also reference dim_wine.wine_key. Without these a merge leaves
+  // staged ratings / similarity rows pointing at the deleted wine.
+  reptStagingRating: db.prepare('UPDATE OR IGNORE staging_rating_candidates SET wine_key = ? WHERE wine_key = ?'),
+  delStagingRating:  db.prepare('DELETE FROM staging_rating_candidates WHERE wine_key = ?'),
+  reptAiNotes:       db.prepare('UPDATE OR IGNORE ai_wine_notes SET wine_key = ? WHERE wine_key = ?'),
+  delAiNotes:        db.prepare('DELETE FROM ai_wine_notes WHERE wine_key = ?'),
+  reptTasting:       db.prepare('UPDATE tasting_session_wines SET wine_key = ? WHERE wine_key = ?'),
+  // wine_similarity is derived (recomputed by `achilles-scraper compute-similarity`).
+  delSimilarity:     db.prepare('DELETE FROM wine_similarity WHERE wine_key = ? OR similar_wine_key = ?'),
   bridgeInsert: db.prepare(`
     INSERT OR IGNORE INTO bridge_wine_variety (wine_key, variety_key, share_pct, source_confidence)
     SELECT ?, variety_key, share_pct, source_confidence FROM bridge_wine_variety WHERE wine_key = ?
@@ -117,6 +126,12 @@ if (APPLY) {
       rerouted.con     += stmts.reptCellCon.run(survivor.wine_key, vdf.wine_key).changes;
       rerouted.staging += stmts.reptStaging.run(survivor.wine_key, vdf.wine_key).changes;
       stmts.delStaging.run(vdf.wine_key);
+      stmts.reptStagingRating.run(survivor.wine_key, vdf.wine_key);
+      stmts.delStagingRating.run(vdf.wine_key);
+      stmts.reptAiNotes.run(survivor.wine_key, vdf.wine_key);
+      stmts.delAiNotes.run(vdf.wine_key);
+      stmts.reptTasting.run(survivor.wine_key, vdf.wine_key);
+      stmts.delSimilarity.run(vdf.wine_key, vdf.wine_key);
       stmts.bridgeInsert.run(survivor.wine_key, vdf.wine_key);
       stmts.bridgeDelete.run(vdf.wine_key);
       stmts.deleteDupe.run(vdf.wine_key);

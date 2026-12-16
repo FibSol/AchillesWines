@@ -1,36 +1,59 @@
 # Copying the dev database to the Home Assistant production Pi
 
 This is the **proven** procedure for replacing the production database with the full
-dev database. It was validated end-to-end on 2026-05-31.
+dev database. First validated on 2026-05-31; revised 2026-12-16 after the Supervisor
+moved add-on data and key-based SSH started working (the whole apply now runs from dev).
 
 > **Why not `scripts/migrate-dev-to-prod.ps1`?**
 > That script assumes it can `ssh`/`scp` directly to `/data/achilles.db` on the Pi.
 > That is **not** how this deployment works. Achilles runs as a **Home Assistant
 > add-on**, and every add-on has an isolated `/data` that the SSH add-on container
-> **cannot see**. External SSH auth to the box was also unreliable (see below).
-> The script is still useful for the *snapshot-building* part; the *apply* part below
+> **cannot see**. Its snapshot-building part is still fine; the apply part below
 > replaces its SSH logic.
 
 ## Topology
 
 - **Prod:** RPi 5 running Home Assistant, add-on slug **`59d464f5_achilles_wines`**,
-  container **`addon_59d464f5_achilles_wines`**.
-- **DB host path:** `/mnt/data/supervisor/addons/data/59d464f5_achilles_wines/achilles.db`
-  (this is the add-on's `/data`).
+  container **`app_59d464f5_achilles_wines`** (was `addon_…` before the Supervisor
+  renamed add-ons to "apps").
+- **DB host path:** `/mnt/data/supervisor/apps/data/59d464f5_achilles_wines/achilles.db`
+  (this is the add-on's `/data`). The old `/mnt/data/supervisor/addons/data/…` directory
+  still exists but is **empty** — do not use it.
 - **Pi:** `192.168.0.251` · **Dev machine:** `192.168.0.6`.
-- **Access:** frenck's **Advanced SSH & Web Terminal** add-on. The **web Terminal tab**
-  (runs as root) is the reliable entry point. Docker/host access requires
-  **Protection mode OFF** (toggle in the add-on's *Info* tab — turn it back ON when done).
+- **Access:** frenck's **Advanced SSH & Web Terminal** add-on, key-based SSH from dev
+  via the `rpi-achilles` host entry in `~/.ssh/config`. The SSH user has passwordless
+  `sudo`; Docker needs `sudo docker` and **Protection mode OFF** on the SSH add-on.
 
-### SSH gotchas (why we don't rely on external SSH)
+### SSH gotchas
 
-- The configured SSH username is not a real `/etc/passwd` account; external key/password
-  auth did not work from dev.
-- The add-on **regenerates `authorized_keys` from its config on every restart**, so keys
-  appended manually to `/root/.ssh/authorized_keys` or `/etc/ssh/authorized_keys` do not
-  persist. (If you want persistent key auth, add the key in the add-on's *Configuration*.)
+- You land **inside the SSH add-on container**, not on the host: its `/tmp` and `/mnt`
+  are not the host's. Host paths only exist inside `sudo docker run -v <host path>:…`,
+  so files are streamed through `docker run -i` (step 2), never copied via `/tmp`.
+- The add-on **regenerates `authorized_keys` from its config on every restart**; the key
+  must be listed in the add-on's *Configuration*, not appended by hand.
+- The `ha` CLI has **no API token in a non-interactive SSH session**
+  (`unauthorized: missing or invalid API token`). Stop/start the add-on from the HA UI
+  (Settings → Apps → Achilles's Wines) or with the `hassio.app_stop` / `hassio.app_start`
+  services (`app: 59d464f5_achilles_wines`). In the **web Terminal** tab
+  `ha apps stop|start` works (`ha addons …` is the old spelling).
+- When piping a script from PowerShell, strip CRs (`tr -d '\r'`) or `sh` fails with
+  `unexpected end of file`.
 
 ## Procedure
+
+Run **step 0** first: the apply is a **full overwrite** — including `cellar_*`,
+`tasting_*`, `dim_source` and all `ops_*`. Anything entered on the live system that is
+not in dev is lost.
+
+### 0. Check the live cellar has not moved on (dev, PowerShell)
+
+```powershell
+$q = "select 'inv',count(*),sum(qty) from cellar_inventory; select 'cons',count(*),datetime(max(consumed_at),'unixepoch') from cellar_consumption; select 'tast',count(*) from tasting_sessions;"
+$q | ssh rpi-achilles "sudo docker run --rm -i -v /mnt/data/supervisor/apps/data/59d464f5_achilles_wines:/d alpine sh -c 'apk add --no-cache sqlite >/dev/null 2>&1; sqlite3 -readonly /d/achilles.db'"
+```
+
+Compare with the same three queries on `data/achilles.db`. If they differ, **stop** —
+merge the live cellar/tasting tables into dev first.
 
 ### 1. Build a clean snapshot (dev, PowerShell)
 
@@ -62,75 +85,84 @@ $tmp = "$env:TEMP\build_snap.py"; [System.IO.File]::WriteAllText($tmp, $py, (New
 
 Note the printed **sha256** — you verify it on the Pi in step 3.
 
-### 2. Serve it on the LAN (dev, a second PowerShell window — leave it open)
+### 2. Upload + verify (dev, PowerShell)
 
-External SSH doesn't work, so the Pi pulls the file over HTTP. Click **Allow** on the
-Windows firewall prompt the first time.
+Streams the file straight into the add-on's data dir as a *separate* file; the live DB
+is not touched yet.
 
 ```powershell
-mkdir C:\Claude\_serve -Force | Out-Null
-Copy-Item C:\Claude\achilles-wines\data\achilles-prod-snapshot.db.gz C:\Claude\_serve\
-C:\Claude\achilles-wines\scraper\.venv\Scripts\python.exe -m http.server 8099 --directory C:\Claude\_serve
+cmd /c "ssh rpi-achilles ""sudo docker run --rm -i -v /mnt/data/supervisor/apps/data/59d464f5_achilles_wines:/d alpine sh -c 'cat > /d/incoming-snapshot.db.gz && sha256sum /d/incoming-snapshot.db.gz'"" < data\achilles-prod-snapshot.db.gz"
+# sha256 must equal the one printed in step 1
 ```
 
-### 3. Pull + verify (Pi web Terminal)
+Then unpack and integrity-check. Save this as `unpack.sh` (LF line endings):
 
 ```sh
-wget -O /tmp/achilles-prod-snapshot.db.gz http://192.168.0.6:8099/achilles-prod-snapshot.db.gz
-sha256sum /tmp/achilles-prod-snapshot.db.gz   # must equal the sha256 from step 1
+apk add --no-cache sqlite >/dev/null 2>&1
+set -e
+gunzip -c /d/incoming-snapshot.db.gz > /d/achilles.db.new
+sqlite3 /d/achilles.db.new "pragma integrity_check; select count(*) from dim_wine;"
 ```
 
-### 4. Apply (Pi web Terminal — Protection mode OFF)
+```powershell
+Get-Content unpack.sh -Raw | ssh rpi-achilles "tr -d '\r' | sudo docker run --rm -i -v /mnt/data/supervisor/apps/data/59d464f5_achilles_wines:/d alpine sh -s"
+```
 
-Stops the add-on, uses a throwaway `alpine` helper to mount the add-on's data dir,
-backs up the current DB, swaps in the snapshot, clears the stale WAL/SHM, integrity-checks,
-then restarts. **Full overwrite** — including `dim_source` and all `ops_*` (dev is the
-single source of truth).
+### 3. Stop the add-on
+
+HA UI, or the `hassio.app_stop` service. Confirm it is really down before swapping:
+
+```powershell
+ssh rpi-achilles "sudo docker ps --format '{{.Names}}' | grep -i achilles"   # must print nothing
+```
+
+### 4. Back up + swap (dev, PowerShell)
+
+Save as `swap.sh` and pipe it exactly like `unpack.sh`:
 
 ```sh
 set -e
-SLUG=59d464f5_achilles_wines
-DATADIR=/mnt/data/supervisor/addons/data/$SLUG
-GZ=/tmp/achilles-prod-snapshot.db.gz
+cd /d
 TS=$(date +%Y%m%d-%H%M%S)
-
-ls -la "$GZ"
-ha addons stop "$SLUG"
-
-docker rm -f achilles_xfer 2>/dev/null || true
-docker run -d --name achilles_xfer -v "$DATADIR":/d alpine sleep 600 >/dev/null
-docker cp "$GZ" achilles_xfer:/d/_snap.db.gz
-docker exec -e TS="$TS" achilles_xfer sh -c '
-  set -e; cd /d
-  if [ -f achilles.db ]; then cp -a achilles.db "achilles.db.bak-$TS"; fi
-  gunzip -c _snap.db.gz > achilles.db.new
-  rm -f achilles.db-wal achilles.db-shm
-  mv achilles.db.new achilles.db
-  rm -f _snap.db.gz
-  ls -la achilles.db
-'
-docker exec achilles_xfer sh -c 'apk add --no-cache sqlite >/dev/null 2>&1 && sqlite3 /d/achilles.db "PRAGMA integrity_check;" || echo "(integrity skipped)"'
-docker rm -f achilles_xfer >/dev/null
-ha addons start "$SLUG"
-echo "APPLY DONE"
+test -f achilles.db.new
+cp achilles.db achilles.db.bak-$TS
+[ -f achilles.db-wal ] && cp achilles.db-wal achilles.db.bak-$TS-wal || true
+mv achilles.db.new achilles.db
+rm -f achilles.db-wal achilles.db-shm incoming-snapshot.db.gz
+ls -l /d
 ```
 
-### 5. Verify + clean up
+The add-on does not always checkpoint its WAL on stop, which is why the `-wal` file is
+backed up alongside the DB — a rollback needs both.
 
-- Open the **Achilles** panel in HA and confirm data loads. Optional row-count check:
-  ```sh
-  docker run --rm -v /mnt/data/supervisor/addons/data/59d464f5_achilles_wines:/d:ro alpine \
-    sh -c 'apk add --no-cache sqlite >/dev/null 2>&1; sqlite3 /d/achilles.db "SELECT COUNT(*) FROM dim_producer; SELECT COUNT(*) FROM dim_wine; SELECT COUNT(*) FROM fact_price;"'
-  ```
-- **Ctrl+C** the dev web-server window (closes the LAN exposure).
-- Turn **Protection mode back ON** for the SSH add-on.
-- Keep the rollback backup (`achilles.db.bak-<TS>` in the data dir) a few days, then delete.
+### 5. Start + verify
+
+Start the add-on (HA UI or `hassio.app_start`), then:
+
+```powershell
+Invoke-RestMethod http://192.168.0.251:3000/api/stats | ConvertTo-Json   # bottles / uniqueWines / ratings
+ssh rpi-achilles "sudo docker logs --tail 12 app_59d464f5_achilles_wines"  # ends with 'Scheduler started'
+```
+
+- Turn **Protection mode back ON** for the SSH add-on if you turned it off.
+- Keep the rollback backup (`achilles.db.bak-<TS>` + `-wal`) a few days, then delete.
 
 ### Rollback
 
+Stop the add-on, then pipe this (with `<TS>` filled in) like the scripts above, and
+start the add-on again:
+
 ```sh
-ha addons stop 59d464f5_achilles_wines
-docker run --rm -v /mnt/data/supervisor/addons/data/59d464f5_achilles_wines:/d alpine \
-  sh -c 'cd /d && cp -a achilles.db.bak-<TS> achilles.db && rm -f achilles.db-wal achilles.db-shm'
-ha addons start 59d464f5_achilles_wines
+set -e
+cd /d
+rm -f achilles.db-wal achilles.db-shm
+cp achilles.db.bak-<TS> achilles.db
+[ -f achilles.db.bak-<TS>-wal ] && cp achilles.db.bak-<TS>-wal achilles.db-wal || true
 ```
+
+### Fallback without SSH
+
+If key auth breaks, use the add-on's **web Terminal** tab (root; `ha` works there): serve
+the `.gz` from dev with `python -m http.server 8099`, pull it **from inside the helper
+container** (`docker run --rm -v /mnt/data/supervisor/apps/data/59d464f5_achilles_wines:/d alpine wget -O /d/incoming-snapshot.db.gz http://192.168.0.6:8099/achilles-prod-snapshot.db.gz`)
+and run the same step 2–5 scripts there.

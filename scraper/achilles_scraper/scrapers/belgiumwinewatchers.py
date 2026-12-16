@@ -43,6 +43,27 @@ def _extract_vintage(text: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+def _card_price_text(card) -> str:
+    """Return the VAT-inclusive regular price text of an <ap-product-box> card.
+
+    Each card lists "€ 445.00 excl VAT" then "€ 538.45 incl 21 VAT" (regular
+    and member blocks). Falls back to the first price-like node on older markup.
+    """
+    for row in card.css(".membership-price-regular .align-baseline"):
+        postfix = row.css_first(".price-postfix")
+        value = row.css_first("span")
+        if postfix and value and "incl" in postfix.text().lower():
+            text = value.text(strip=True)
+            # "€ 1,250.00" → drop the thousands separator
+            return text.replace(",", "") if "." in text else text
+    node = (
+        card.css_first(".price")
+        or card.css_first(".product-price")
+        or card.css_first("[class*='price']")
+    )
+    return node.text(strip=True) if node else ""
+
+
 def _extract_price(text: str) -> Optional[float]:
     m = re.search(r"(\d+[.,]\d{1,2})", text or "")
     if m:
@@ -214,6 +235,7 @@ class BelgiumWineWatchersScraper(BaseScraper):
 
         page = 1
         total_fetched = 0
+        previous_links: Optional[list] = None
 
         with httpx.Client(headers=headers, timeout=30, follow_redirects=True) as client:
             while True:
@@ -273,6 +295,18 @@ class BelgiumWineWatchersScraper(BaseScraper):
 
                 _logger.info("page=%d cards=%d", page, len(product_cards))
 
+                # The catalogue is an Angular app that loads more products over an
+                # authenticated API; plain ?page=N returns the first page again.
+                # Stop instead of looping forever on identical pages.
+                links = [
+                    (a.attrs.get("href") if (a := c.css_first("a[href]")) else None)
+                    for c in product_cards
+                ]
+                if links == previous_links:
+                    _logger.info("page=%d repeats the previous page — end of catalogue", page)
+                    break
+                previous_links = links
+
                 if cached and cached[0] == page_hash:
                     _logger.info("page=%d unchanged (hash match), skipping", page)
                     result.rows_skipped_unchanged += len(product_cards)
@@ -296,7 +330,8 @@ class BelgiumWineWatchersScraper(BaseScraper):
                         break
 
                     name_node = (
-                        card.css_first(".product-title")
+                        card.css_first(".product-box-title")
+                        or card.css_first(".product-title")
                         or card.css_first(".product-name")
                         or card.css_first("h2")
                         or card.css_first("h3")
@@ -308,13 +343,7 @@ class BelgiumWineWatchersScraper(BaseScraper):
                         result.rows_dlq += 1
                         continue
 
-                    price_node = (
-                        card.css_first(".price")
-                        or card.css_first(".product-price")
-                        or card.css_first("[class*='price']")
-                    )
-                    price_text = price_node.text(strip=True) if price_node else ""
-                    price_eur = _extract_price(price_text)
+                    price_eur = _extract_price(_card_price_text(card))
                     if price_eur is None:
                         write_dlq(
                             self.conn, SOURCE_KEY, batch_id,
@@ -330,7 +359,12 @@ class BelgiumWineWatchersScraper(BaseScraper):
                     product_url = url
                     if link_node:
                         href = link_node.attrs.get("href", "")
-                        product_url = href if href.startswith("http") else f"{_BASE}{href}"
+                        if href.startswith("http"):
+                            product_url = href
+                        elif href.startswith("/"):
+                            product_url = f"{_BASE}{href}"
+                        else:  # card links are relative slugs under /en/
+                            product_url = f"{_BASE}/en/{href}"
 
                     color_text = card.text(strip=True)
                     color = _map_color(color_text)
@@ -339,7 +373,9 @@ class BelgiumWineWatchersScraper(BaseScraper):
                         json.dumps({"name": raw_name, "price": price_eur, "url": product_url}, sort_keys=True).encode()
                     ).hexdigest()
 
-                    producer_norm = normalize_producer(raw_name)
+                    maker_node = card.css_first(".product-box-manufactor")
+                    producer_name = (maker_node.text(strip=True) if maker_node else "") or raw_name
+                    producer_norm = normalize_producer(producer_name)
                     if not producer_norm:
                         write_dlq(
                             self.conn, SOURCE_KEY, batch_id,
@@ -353,7 +389,7 @@ class BelgiumWineWatchersScraper(BaseScraper):
                     region = appellation
                     cuvee_norm = normalize_cuvee(raw_name, strip_words=[producer_norm, appellation_norm])
                     wine_key = compute_wine_key(producer_norm, cuvee_norm, vintage, appellation_norm)
-                    _ensure_producer(self.conn, producer_norm, raw_name)
+                    _ensure_producer(self.conn, producer_norm, producer_name)
 
                     if not _ensure_wine(
                         self.conn, wine_key, producer_norm, raw_name,

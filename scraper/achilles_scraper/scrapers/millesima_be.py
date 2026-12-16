@@ -1,23 +1,19 @@
 # REGISTER_IN_CLI = True
 """
-Millesima.be scraper — retail price ingestion via Next.js internal JSON API.
+Millesima.be scraper — retail price ingestion from the catalogue listing pages.
 
 Millesima.be is the Belgian variant of millesima.fr and uses the same
-Next.js structure: buildId in __NEXT_DATA__, product data via
-/_next/data/{buildId}/tous-nos-vins.html.json.
-
-Re-uses the same parsing logic as millesima.py but targets .be domain.
+Next.js App Router structure. Re-uses the listing extraction and product
+parsing of millesima.py but targets the .be domain.
 """
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 import uuid
 import sqlite3
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import datetime
 from typing import Optional
 
 try:
@@ -30,6 +26,7 @@ except ImportError:
 from .base import BaseScraper, ScrapeResult
 from ..identity import normalize_producer, normalize_cuvee, compute_wine_key, norm_text
 from ..dlq import write_dlq, insert_staging_candidate
+from .millesima import _bottle_price, iter_listing_pages, parse_product
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -41,137 +38,6 @@ _BASE = "https://www.millesima.be"
 _CATALOGUE_SLUG = "tous-nos-vins.html"
 
 _logger = logging.getLogger(__name__)
-
-
-def _build_id_cache_path() -> Path:
-    data_dir = os.environ.get("ACHILLES_DATA_DIR", "data")
-    return Path(data_dir) / "millesima_be_build_id.json"
-
-
-def _load_cached_build_id() -> Optional[tuple[str, str]]:
-    cache_path = _build_id_cache_path()
-    try:
-        with cache_path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        build_id = data.get("build_id")
-        cached_at = data.get("cached_at", "")
-        if build_id:
-            return build_id, cached_at
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        pass
-    return None
-
-
-def _save_cached_build_id(build_id: str) -> None:
-    cache_path = _build_id_cache_path()
-    cached_at = datetime.now(timezone.utc).isoformat()
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with cache_path.open("w", encoding="utf-8") as fh:
-            json.dump({"build_id": build_id, "cached_at": cached_at}, fh)
-    except OSError as exc:
-        _logger.warning("Could not write buildId cache to %s: %s", cache_path, exc)
-
-
-def _fetch_build_id(client: "httpx.Client", fetch_fn=None) -> Optional[str]:
-    """Fetch the Next.js buildId from the millesima.be homepage __NEXT_DATA__ block."""
-    try:
-        url = f"{_BASE}/"
-        r = fetch_fn(url) if fetch_fn is not None else client.get(url, timeout=15)
-        tree = HTMLParser(r.text)
-        nd = tree.css_first("#__NEXT_DATA__")
-        build_id: Optional[str] = None
-        if nd:
-            build_id = json.loads(nd.text()).get("buildId")
-        if build_id:
-            _save_cached_build_id(build_id)
-        return build_id
-    except Exception as exc:
-        cached = _load_cached_build_id()
-        if cached is not None:
-            build_id_cached, cached_at = cached
-            _logger.warning(
-                "millesima.be homepage unreachable, using cached buildId from %s", cached_at
-            )
-            return build_id_cached
-        raise
-
-
-def _extract_vintage(text: str) -> Optional[int]:
-    m = re.search(r"\b(199\d|20[0-3]\d)\b", text or "")
-    return int(m.group(1)) if m else None
-
-
-def _attr_value(attrs: dict, key: str) -> str:
-    v = attrs.get(key)
-    if v is None:
-        return ""
-    if isinstance(v, dict):
-        return str(v.get("value") or "")
-    if isinstance(v, list) and v:
-        return str(v[0].get("value") or "")
-    return str(v)
-
-
-_COLOR_MAP = {
-    "rouge": "red",
-    "blanc": "white",
-    "rosé": "rosé",
-    "rose": "rosé",
-    "champagne": "sparkling",
-    "effervescent": "sparkling",
-    "pétillant": "sparkling",
-    "petillant": "sparkling",
-    "liquoreux": "sweet",
-    "moelleux": "sweet",
-    "fortifié": "fortified",
-    "fortifie": "fortified",
-    "orange": "orange",
-}
-
-
-def _map_color(raw: str) -> str:
-    return _COLOR_MAP.get(raw.lower().strip(), "red")
-
-
-def _parse_product(p: dict) -> Optional[dict]:
-    """Convert a Millesima.be JSON product dict to a normalised card dict."""
-    raw_name = (p.get("productName") or "").strip()
-    if not raw_name:
-        return None
-
-    attrs = p.get("attributes") or {}
-
-    price_eur: Optional[float] = None
-    items = p.get("items") or []
-    if items:
-        item = items[0]
-        price_eur = item.get("offerPrice") or item.get("listPrice")
-    if price_eur is None:
-        price_eur = p.get("minPrice")
-    if price_eur is None:
-        return None
-
-    vintage_raw = _attr_value(attrs, "millesime")
-    vintage = _extract_vintage(vintage_raw) or _extract_vintage(raw_name)
-
-    appellation = _attr_value(attrs, "appellation").strip()
-    region = _attr_value(attrs, "vignoble").strip() or _attr_value(attrs, "region").strip()
-    color = _map_color(_attr_value(attrs, "couleur"))
-
-    seo = (p.get("seoKeyword") or "").removesuffix(".html")
-    source_url = f"{_BASE}/{seo}.html" if seo else _BASE
-
-    return {
-        "name": raw_name,
-        "vintage": vintage,
-        "price_eur": float(price_eur),
-        "source_url": source_url,
-        "appellation": appellation,
-        "region": region,
-        "color": color,
-        "card_hash": hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest(),
-    }
 
 
 def _find_appellation_key(conn: sqlite3.Connection, appellation_norm: str) -> Optional[int]:
@@ -309,7 +175,6 @@ class MillesimaBeScraper(BaseScraper):
             "Accept-Language": "fr-BE,fr;q=0.9,nl;q=0.8,en;q=0.7",
         }
 
-        page = 1
         total_fetched = 0
 
         with httpx.Client(headers=headers, timeout=30, follow_redirects=True) as client:
@@ -318,48 +183,21 @@ class MillesimaBeScraper(BaseScraper):
                 resp.raise_for_status()
                 return resp
 
-            build_id = _fetch_build_id(client, fetch_fn=_get)
-            if not build_id:
-                result.error = "Could not fetch Next.js buildId from millesima.be homepage"
-                return result
-
+            pages = iter_listing_pages(_get, _BASE)
             while True:
-                url = (
-                    f"{_BASE}/_next/data/{build_id}/{_CATALOGUE_SLUG}.json"
-                    f"?page={page}&slug[]={_CATALOGUE_SLUG}"
-                )
                 try:
-                    resp = _get(url)
-                except Exception as e:
-                    result.error = f"HTTP error on page {page}: {e}"
-                    write_dlq(self.conn, SOURCE_KEY, batch_id, "auth_error", str(e), {"url": url})
-                    result.rows_dlq += 1
-                    break
-
-                if resp.status_code in (403, 429):
-                    msg = f"Blocked by millesima.be: HTTP {resp.status_code} on {url}"
-                    write_dlq(self.conn, SOURCE_KEY, batch_id, "auth_error", msg, {"url": url, "status": resp.status_code})
-                    result.rows_dlq += 1
-                    result.error = msg
-                    break
-
-                if resp.status_code != 200:
-                    result.error = f"Unexpected HTTP {resp.status_code} on {url}"
-                    break
-
-                try:
-                    page_data = resp.json()
-                except Exception:
-                    result.error = f"Invalid JSON on page {page}"
-                    break
-
-                props = page_data.get("pageProps", {})
-                products_raw = props.get("products", [])
-
-                if not products_raw:
+                    url, color, products_raw = next(pages)
+                except StopIteration:
                     break  # end of catalogue
+                except Exception as e:
+                    result.error = f"HTTP error while paging the catalogue: {e}"
+                    write_dlq(self.conn, SOURCE_KEY, batch_id, "auth_error", str(e), {})
+                    result.rows_dlq += 1
+                    break
 
-                page_hash = hashlib.sha256(resp.content).hexdigest()
+                page_hash = hashlib.sha256(
+                    json.dumps(products_raw, sort_keys=True).encode()
+                ).hexdigest()
 
                 cached = self.conn.execute(
                     "SELECT last_hash FROM ops_content_hashes WHERE url = ?", (url,)
@@ -368,8 +206,6 @@ class MillesimaBeScraper(BaseScraper):
                     result.rows_skipped_unchanged += len(products_raw)
                     if limit is not None and total_fetched + len(products_raw) >= limit:
                         break
-                    page += 1
-                    time.sleep(0.5)
                     continue
 
                 self.conn.execute(
@@ -385,7 +221,11 @@ class MillesimaBeScraper(BaseScraper):
                     if limit is not None and total_fetched >= limit:
                         break
 
-                    card = _parse_product(raw_product)
+                    if raw_product.get("items") and _bottle_price(raw_product["items"]) is None:
+                        result.rows_skipped_unchanged += 1  # no 75 cl format on offer
+                        continue
+
+                    card = parse_product(raw_product, _BASE, color)
                     if card is None:
                         write_dlq(
                             self.conn, SOURCE_KEY, batch_id,
@@ -463,7 +303,5 @@ class MillesimaBeScraper(BaseScraper):
                 if limit is not None and total_fetched >= limit:
                     break
 
-                page += 1
-                time.sleep(1.0)
 
         return result

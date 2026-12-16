@@ -1,20 +1,20 @@
 """
-Millesima.fr scraper — retail price ingestion via Next.js internal JSON API.
+Millesima.fr scraper — retail price ingestion from the catalogue listing pages.
 
-Millesima migrated to Next.js; product data lives in /_next/data/{buildId}/
-tous-nos-vins.html.json. The buildId is fetched once per run from the homepage
-__NEXT_DATA__ block. Each page returns ~44 products; total catalogue ~10 900.
+Millesima runs on the Next.js App Router: product data is embedded in the
+React flight payload of /tous-nos-vins.html (the old /_next/data/{buildId}/
+JSON feed no longer exists). Each page returns 43 products; total catalogue
+~11 000, walked once per colour facet.
 """
 import hashlib
 import json
 import logging
-import os
+import random
 import re
 import time
 import uuid
 import sqlite3
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import datetime
 from typing import Optional
 
 try:
@@ -43,74 +43,53 @@ _CATALOGUE_SLUG = "tous-nos-vins.html"
 _logger = logging.getLogger(__name__)
 
 
-def _build_id_cache_path() -> Path:
-    """Return the path to the buildId cache file, honouring ACHILLES_DATA_DIR."""
-    data_dir = os.environ.get("ACHILLES_DATA_DIR", "data")
-    return Path(data_dir) / "millesima_build_id.json"
+# Listing pages are filtered by the "couleur" facet so every product comes with
+# a colour (the product records themselves carry none). Facet ids are the same
+# on millesima.fr and millesima.be. "Rouge et Blanc" mixed cases are ignored.
+_COLOR_FACETS = (("8", "red"), ("5", "white"), ("2", "rosé"))
+
+_FLIGHT_RE = re.compile(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)')
 
 
-def _load_cached_build_id() -> Optional[tuple[str, str]]:
-    """Return (build_id, cached_at) from the cache file, or None if absent/invalid."""
-    cache_path = _build_id_cache_path()
-    try:
-        with cache_path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        build_id = data.get("build_id")
-        cached_at = data.get("cached_at", "")
-        if build_id:
-            return build_id, cached_at
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        pass
-    return None
+def _human_pause(low: float, high: float) -> None:
+    """Sleep a random duration so requests are not evenly spaced."""
+    time.sleep(random.uniform(low, high))
 
 
-def _save_cached_build_id(build_id: str) -> None:
-    """Persist *build_id* to the JSON sidecar file."""
-    cache_path = _build_id_cache_path()
-    cached_at = datetime.now(timezone.utc).isoformat()
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with cache_path.open("w", encoding="utf-8") as fh:
-            json.dump({"build_id": build_id, "cached_at": cached_at}, fh)
-    except OSError as exc:
-        _logger.warning("Could not write buildId cache to %s: %s", cache_path, exc)
+def _extract_products(html: str) -> list[dict]:
+    """Return the product list embedded in a Millesima listing page.
 
-
-def _fetch_build_id(client: "httpx.Client", fetch_fn=None) -> Optional[str]:
-    """Fetch the Next.js buildId from the homepage __NEXT_DATA__ block.
-
-    ``fetch_fn`` is an optional callable(url) → Response injected by the
-    scraper so that HTTP goes through the retry wrapper.  Falls back to a
-    plain ``client.get`` when not provided (used by unit tests / standalone
-    callers).
-
-    On success the buildId is persisted to ``data/millesima_build_id.json``
-    (path controlled by ``ACHILLES_DATA_DIR`` env var).
-
-    On failure (after retries are exhausted by the caller), if a cached value
-    exists it is returned with a warning.  If no cache exists the original
-    exception is re-raised.
+    The site runs on the Next.js App Router: page data is no longer in
+    __NEXT_DATA__ / _next/data but in the React flight payload, emitted as
+    ``self.__next_f.push([1, "<json-escaped string>"])`` script calls. The
+    listing state holds a ``"products":[…]`` JSON array.
     """
+    flight = "".join(json.loads(chunk) for chunk in _FLIGHT_RE.findall(html))
+    m = re.search(r'"products":\[', flight)
+    if not m:
+        return []
     try:
-        url = f"{_BASE}/"
-        r = fetch_fn(url) if fetch_fn is not None else client.get(url, timeout=15)
-        tree = HTMLParser(r.text)
-        nd = tree.css_first("#__NEXT_DATA__")
-        build_id: Optional[str] = None
-        if nd:
-            build_id = json.loads(nd.text()).get("buildId")
-        if build_id:
-            _save_cached_build_id(build_id)
-        return build_id
-    except Exception as exc:
-        cached = _load_cached_build_id()
-        if cached is not None:
-            build_id_cached, cached_at = cached
-            _logger.warning(
-                "homepage unreachable, using cached buildId from %s", cached_at
-            )
-            return build_id_cached
-        raise
+        products, _ = json.JSONDecoder().raw_decode(flight, m.end() - 1)
+    except json.JSONDecodeError:
+        return []
+    return [p for p in products if isinstance(p, dict)]
+
+
+def iter_listing_pages(get, base: str):
+    """Yield (url, color, products) for every catalogue page of every colour.
+
+    ``get`` is a callable(url) → Response that raises on HTTP errors.
+    """
+    for facet_id, color in _COLOR_FACETS:
+        page = 1
+        while True:
+            url = f"{base}/{_CATALOGUE_SLUG}?facets=couleur:{facet_id}&page={page}"
+            products = _extract_products(get(url).text)
+            if not products:
+                break
+            yield url, color, products
+            page += 1
+            _human_pause(1.5, 4.5)
 
 
 def _extract_vintage(text: str) -> Optional[int]:
@@ -118,85 +97,74 @@ def _extract_vintage(text: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def _attr_value(attrs: dict, key: str) -> str:
-    """Extract the string value from an attribute dict or return ''."""
-    v = attrs.get(key)
-    if v is None:
-        return ""
-    if isinstance(v, dict):
-        return str(v.get("value") or "")
-    if isinstance(v, list) and v:
-        return str(v[0].get("value") or "")
-    return str(v)
+def _bottle_price(items: list) -> Optional[float]:
+    """Price in EUR of one 75 cl bottle, or None if the product has no 75 cl item.
 
-
-_COLOR_MAP = {
-    "rouge": "red",
-    "blanc": "white",
-    "rosé": "rosé",
-    "rose": "rosé",
-    "champagne": "sparkling",
-    "effervescent": "sparkling",
-    "pétillant": "sparkling",
-    "petillant": "sparkling",
-    "liquoreux": "sweet",
-    "moelleux": "sweet",
-    "fortifié": "fortified",
-    "fortifie": "fortified",
-    "orange": "orange",
-}
-
-
-def _map_color(raw: str) -> str:
-    return _COLOR_MAP.get(raw.lower().strip(), "red")
-
-
-def _parse_product(p: dict) -> Optional[dict]:
+    Prefers the single-bottle item; otherwise the per-bottle price of a 75 cl
+    case. Other formats (magnum, half…) are ignored — the wine_key has no format.
     """
-    Convert a Millesima JSON product dict to a normalised card dict.
+    best: Optional[float] = None
+    for item in items or []:
+        facts = item.get("trackingFacts") or {}
+        if (facts.get("formatShortLabel") or "").upper() != "75CL":
+            continue
+        price = item.get("price")
+        if not isinstance(price, (int, float)) or price <= 0:
+            continue
+        try:
+            units = int(facts.get("unitCount") or 1)
+        except ValueError:
+            continue
+        if units == 1:
+            return float(price)
+        if best is None and units > 1:
+            best = round(price / units, 2)
+    return best
+
+
+def parse_product(p: dict, base: str, color: str) -> Optional[dict]:
+    """
+    Convert a Millesima listing product dict to a normalised card dict.
     Returns None if essential fields are missing.
     """
-    raw_name = (p.get("productName") or "").strip()
+    raw_name = p.get("name")
+    raw_name = raw_name.strip() if isinstance(raw_name, str) else ""
     if not raw_name:
         return None
 
-    attrs = p.get("attributes") or {}
-
-    # Price: prefer first item's offerPrice, then listPrice, then product minPrice
-    price_eur: Optional[float] = None
-    items = p.get("items") or []
-    if items:
-        item = items[0]
-        price_eur = item.get("offerPrice") or item.get("listPrice")
-    if price_eur is None:
-        price_eur = p.get("minPrice")
+    price_eur = _bottle_price(p.get("items"))
     if price_eur is None:
         return None
 
-    # Vintage: prefer attribute value dict, fall back to product name
-    vintage_raw = _attr_value(attrs, "millesime")
-    vintage = _extract_vintage(vintage_raw) or _extract_vintage(raw_name)
+    def _text(key: str) -> str:
+        # Absent values are serialised as the literal string "$undefined".
+        v = p.get(key)
+        return v.strip() if isinstance(v, str) and not v.startswith("$") else ""
 
-    appellation = _attr_value(attrs, "appellation").strip()
-    region = _attr_value(attrs, "vignoble").strip() or _attr_value(attrs, "region").strip()
-    color = _map_color(_attr_value(attrs, "couleur"))
-    # Republished James Suckling score (self-labelled "J. Suckling" in the JSON).
-    note_js = _attr_value(attrs, "note_js").strip()
+    vintage = _extract_vintage(_text("vintage")) or _extract_vintage(raw_name)
+    region = _text("region")
+    if region.lower() == "champagne":
+        color = "sparkling"
 
-    # seoKeyword already includes .html suffix on some products — strip to avoid double
-    seo = (p.get("seoKeyword") or "").removesuffix(".html")
-    source_url = f"{_BASE}/{seo}.html" if seo else _BASE
+    # Republished James Suckling score.
+    note_js = ""
+    for note in p.get("criticNotes") or []:
+        if isinstance(note, dict) and note.get("critic") == "JS":
+            note_js = str(note.get("value") or "").strip()
 
+    url_path = _text("url")
     return {
         "name": raw_name,
         "vintage": vintage,
-        "price_eur": float(price_eur),
-        "source_url": source_url,
-        "appellation": appellation,
+        "price_eur": price_eur,
+        "source_url": f"{base}{url_path}" if url_path else base,
+        "appellation": _text("appellation"),
         "region": region,
         "color": color,
         "note_js": note_js,
-        "card_hash": hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest(),
+        "card_hash": hashlib.sha256(
+            json.dumps([p.get("partnumber"), price_eur], sort_keys=True).encode()
+        ).hexdigest(),
     }
 
 
@@ -357,7 +325,6 @@ class MillesimaScraper(BaseScraper):
             "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
         }
 
-        page = 1
         total_fetched = 0
         ratings_upserted = 0
 
@@ -368,48 +335,21 @@ class MillesimaScraper(BaseScraper):
                 resp.raise_for_status()
                 return resp
 
-            build_id = _fetch_build_id(client, fetch_fn=_get)
-            if not build_id:
-                result.error = "Could not fetch Next.js buildId from millesima.fr homepage"
-                return result
-
+            pages = iter_listing_pages(_get, _BASE)
             while True:
-                url = (
-                    f"{_BASE}/_next/data/{build_id}/{_CATALOGUE_SLUG}.json"
-                    f"?page={page}&slug[]={_CATALOGUE_SLUG}"
-                )
                 try:
-                    resp = _get(url)
-                except Exception as e:
-                    result.error = f"HTTP error on page {page}: {e}"
-                    write_dlq(self.conn, SOURCE_KEY, batch_id, "auth_error", str(e), {"url": url})
-                    result.rows_dlq += 1
-                    break
-
-                if resp.status_code in (403, 429):
-                    msg = f"Blocked by millesima.fr: HTTP {resp.status_code} on {url}"
-                    write_dlq(self.conn, SOURCE_KEY, batch_id, "auth_error", msg, {"url": url, "status": resp.status_code})
-                    result.rows_dlq += 1
-                    result.error = msg
-                    break
-
-                if resp.status_code != 200:
-                    result.error = f"Unexpected HTTP {resp.status_code} on {url}"
-                    break
-
-                try:
-                    page_data = resp.json()
-                except Exception:
-                    result.error = f"Invalid JSON on page {page}"
-                    break
-
-                props = page_data.get("pageProps", {})
-                products_raw = props.get("products", [])
-
-                if not products_raw:
+                    url, color, products_raw = next(pages)
+                except StopIteration:
                     break  # end of catalogue
+                except Exception as e:
+                    result.error = f"HTTP error while paging the catalogue: {e}"
+                    write_dlq(self.conn, SOURCE_KEY, batch_id, "auth_error", str(e), {})
+                    result.rows_dlq += 1
+                    break
 
-                page_hash = hashlib.sha256(resp.content).hexdigest()
+                page_hash = hashlib.sha256(
+                    json.dumps(products_raw, sort_keys=True).encode()
+                ).hexdigest()
 
                 # Content-hash check: skip page if unchanged
                 cached = self.conn.execute(
@@ -419,8 +359,6 @@ class MillesimaScraper(BaseScraper):
                     result.rows_skipped_unchanged += len(products_raw)
                     if limit is not None and total_fetched + len(products_raw) >= limit:
                         break
-                    page += 1
-                    time.sleep(0.5)
                     continue
 
                 self.conn.execute(
@@ -436,7 +374,11 @@ class MillesimaScraper(BaseScraper):
                     if limit is not None and total_fetched >= limit:
                         break
 
-                    card = _parse_product(raw_product)
+                    if raw_product.get("items") and _bottle_price(raw_product["items"]) is None:
+                        result.rows_skipped_unchanged += 1  # no 75 cl format on offer
+                        continue
+
+                    card = parse_product(raw_product, _BASE, color)
                     if card is None:
                         write_dlq(
                             self.conn, SOURCE_KEY, batch_id,
@@ -535,8 +477,6 @@ class MillesimaScraper(BaseScraper):
                 if limit is not None and total_fetched >= limit:
                     break
 
-                page += 1
-                time.sleep(1.0)
 
         if ratings_upserted:
             _logger.info("millesima: upserted %d James Suckling ratings", ratings_upserted)

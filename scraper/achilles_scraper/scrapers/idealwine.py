@@ -168,6 +168,48 @@ def _ensure_producer(conn: sqlite3.Connection, producer_norm: str, producer_name
         return False
 
 
+def _jwt_refresh_auth() -> "httpx.Auth":
+    """httpx auth hook that renews the iDealwine JWT when it expires.
+
+    The token lives 300 s — far shorter than a catalogue run — and the API
+    offers no refresh token. On a 401 the hook logs in again with the IDEALWINE
+    credentials and replays the request once; later requests use the new token.
+    """
+    from ..auth import get_credentials
+
+    class _JwtRefreshAuth(httpx.Auth):
+        requires_response_body = True
+
+        def __init__(self) -> None:
+            self._token: Optional[str] = None
+
+        def auth_flow(self, request):
+            if self._token:
+                request.headers["Authorization"] = f"Bearer {self._token}"
+            response = yield request
+            if response.status_code != 401:
+                return
+
+            creds = get_credentials("idealwine")
+            login = yield httpx.Request(
+                "POST",
+                _AUTH_URL,
+                json={"email": creds.username, "password": creds.password},
+                headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+            )
+            if login.status_code != 200:
+                return
+            token = login.json().get("token")
+            if not token:
+                return
+            _logger.info("iDealwine JWT expired — renewed")
+            self._token = token
+            request.headers["Authorization"] = f"Bearer {token}"
+            yield request
+
+    return _JwtRefreshAuth()
+
+
 def _get_jwt_client(source_code: str, headers: Optional[dict] = None) -> "httpx.Client":
     """Authenticate with the Sylius JWT endpoint and return an authorized httpx.Client.
 
@@ -513,6 +555,7 @@ class IDealwineScraper(AuthenticatedScraper):
         client = None
         try:
             client = self.authenticated_client(headers=headers, conn=self.conn)
+            client.auth = _jwt_refresh_auth()
         except AuthMissingError as e:
             return ScrapeResult(error=str(e))
         except AuthError as e:
@@ -819,6 +862,7 @@ class IDealwineAuctionsScraper(AuthenticatedScraper):
         client = None
         try:
             client = self.authenticated_client(headers=headers, conn=self.conn)
+            client.auth = _jwt_refresh_auth()
         except AuthMissingError as e:
             return ScrapeResult(error=str(e))
         except AuthError as e:
@@ -1201,6 +1245,7 @@ class IDealwineHistoricalScraper(IDealwineAuctionsScraper):
         client = None
         try:
             client = self.authenticated_client(headers=headers, conn=self.conn)
+            client.auth = _jwt_refresh_auth()
         except AuthMissingError as e:
             return ScrapeResult(error=str(e))
         except AuthError as e:

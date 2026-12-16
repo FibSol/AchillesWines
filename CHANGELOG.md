@@ -11,6 +11,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Wine Spectator vintage chart** — ingested the public WS wallet-card PDF (updated Jan 2026) into `fact_vintage_rating` via `scripts/seed_ws_vintage_chart.mjs` + committed source data in `scripts/data/ws-vintage-chart-2026.json`. 130 region×vintage scores (/100) across 15 Achilles regions, mapped from WS buckets onto the canonical `dim_appellation.region` vocabulary (Left Bank → Médoc+Graves, Right Bank → Libournais, Tuscany cuvées → Toscane, etc.) with the WS sub-bucket preserved in `subregion`. Adds first-ever vintage coverage for La Rioja. New-World/no-overlap buckets are intentionally skipped (logged) to avoid floating heatmap cells; reuses the existing `wine_spectator` source and is idempotent (clears-then-reinserts by source). No PerimeterX bypass — the data comes from the open S3 PDF.
 ---
 
+## [1.5.1] — 2026-12-16
+
+### Fixed
+- **Millésima (FR + BE) scraper** — the site dropped its `_next/data/{buildId}` JSON endpoints; both scrapers now read the product list from the App Router flight payload of `/tous-nos-vins.html` (one pass per colour facet), price the single 75 cl bottle (or case price / unit count) and skip listings with no 75 cl format. The buildId cache and its test are removed.
+- **Vente-à-la-Propriété scraper** — login returns 204 with a session cookie; the Algolia key is now read from `/api/_auth/session` (falling back to a scan of `__NUXT_DATA__` instead of a hard-coded index). Non-75 cl formats and primeur offers are skipped.
+- **iDealwine scraper** — the Sylius JWT expires after 300 s; an `httpx.Auth` flow now re-authenticates on 401 and replays the request. (Prices are still unavailable: the variant endpoint now answers 403.)
+- **Belgium Wine Watchers scraper** — new card markup (title, producer, VAT-inclusive regular price), relative links, and a guard that stops when the site repeats the same page for every `?page=N` (previously looped forever).
+- **`dedupe-wines.mjs` / `merge-vin-de-france-ghosts.mjs`** — merging two wines now also re-points `staging_rating_candidates`, `ai_wine_notes` and `tasting_session_wines`, and drops the derived `wine_similarity` rows of the deleted wine. Previously ~5,000 staged ratings were left pointing at deleted wines after a cleanup run.
+
+### Changed
+- Millésima and Vente-à-la-Propriété scrapers wait a random interval between requests instead of a fixed one.
+- `docs/DEPLOY-HA.md` rewritten for the current Home Assistant layout (`supervisor/apps/data`, `app_…` container, SSH-driven apply, pre-flight check that the live cellar has not diverged).
+
+---
+
 ## [1.5.0] — 2026-07-04
 
 ### Added
