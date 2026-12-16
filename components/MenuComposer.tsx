@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Plus,
   Trash2,
@@ -13,6 +14,8 @@ import {
   MinusCircle,
   CheckCircle2,
   Loader2,
+  PlusCircle,
+  Printer,
 } from "lucide-react";
 import { ConfidenceBadge, deriveConfidence, type ConfidenceLabels } from "@/components/ConfidenceBadge";
 
@@ -94,6 +97,14 @@ export interface MenuLabels {
   consumeConfirm: string;
   consumeCancel: string;
   consumeSuccess: string;
+  selectWine: string;
+  selectedWine: string;
+  listTitle: string;
+  listHint: string;
+  bottles: string;
+  totalBottles: string;
+  print: string;
+  wine: string;
   confidence: ConfidenceLabels;
 }
 
@@ -161,6 +172,22 @@ export function MenuComposer({ labels }: { labels: MenuLabels }) {
     }
   }
 
+  // Wines picked for the printable service list: `${courseId}|${wineKey}` → bottles.
+  const [selection, setSelection] = useState<Map<string, number>>(new Map());
+
+  function toggleSelected(key: string) {
+    setSelection((m) => {
+      const next = new Map(m);
+      // Default: one 75 cl bottle pours about six glasses.
+      if (!next.delete(key)) next.set(key, Math.max(1, Math.ceil(guests / 6)));
+      return next;
+    });
+  }
+
+  function setBottles(key: string, bottles: number) {
+    setSelection((m) => new Map(m).set(key, Math.max(1, Math.min(99, bottles || 1))));
+  }
+
   function addCourse() {
     setCourses((cs) => [...cs, { id: uid(), type: "plat", dish: "" }]);
   }
@@ -175,6 +202,7 @@ export function MenuComposer({ labels }: { labels: MenuLabels }) {
     setLoading(true);
     setError(null);
     setResponse(null);
+    setSelection(new Map());
     try {
       const r = await fetch("/api/pairing/propose", {
         method: "POST",
@@ -198,6 +226,20 @@ export function MenuComposer({ labels }: { labels: MenuLabels }) {
       setLoading(false);
     }
   }
+
+  const listRows = (response?.suggestions ?? []).flatMap((s) => {
+    const course = courses.find((c) => c.id === s.courseId);
+    if (!course) return [];
+    return s.picks.flatMap((p) => {
+      const key = `${s.courseId}|${p.candidate.wineKey}`;
+      const bottles = selection.get(key);
+      return bottles === undefined ? [] : [{ key, course, wine: p.candidate, bottles }];
+    });
+  });
+  const totalBottles = listRows.reduce((n, r) => n + r.bottles, 0);
+  // Shrink the type as the list grows so it stays on one A4 page.
+  // (~650pt of table height on A4, ~3.8em per two-line row.)
+  const printFontPt = Math.max(6, Math.min(12, Math.floor((650 / (3.8 * Math.max(1, listRows.length))) * 2) / 2));
 
   return (
     <div className="space-y-8">
@@ -348,6 +390,8 @@ export function MenuComposer({ labels }: { labels: MenuLabels }) {
                       const cs = getConsumeState(p.candidate.wineKey, p.candidate.inventoryQty);
                       const effectiveQty = cs.remainingQty;
                       const hasStock = effectiveQty > 0;
+                      const selKey = `${s.courseId}|${p.candidate.wineKey}`;
+                      const isSelected = selection.has(selKey);
 
                       return (
                         <div key={p.candidate.wineKey} className="glass-card p-4 relative flex flex-col">
@@ -429,6 +473,24 @@ export function MenuComposer({ labels }: { labels: MenuLabels }) {
                             ))}
                           </ul>
 
+                          <button
+                            type="button"
+                            onClick={() => toggleSelected(selKey)}
+                            aria-pressed={isSelected}
+                            className={`mt-3 flex items-center gap-1.5 text-xs transition ${
+                              isSelected
+                                ? "text-[color:var(--color-accent)] font-semibold"
+                                : "text-[color:var(--color-fg-muted)] hover:text-[color:var(--color-magenta-400)]"
+                            }`}
+                          >
+                            {isSelected ? (
+                              <CheckCircle2 className="size-3.5" strokeWidth={2.5} />
+                            ) : (
+                              <PlusCircle className="size-3.5" strokeWidth={2} />
+                            )}
+                            {isSelected ? labels.selectedWine : labels.selectWine}
+                          </button>
+
                           {/* ── Consume widget (only for cellar wines) ─────── */}
                           {hasStock && (
                             <div className="mt-3 pt-3 border-t border-[color:var(--color-border)]">
@@ -501,6 +563,120 @@ export function MenuComposer({ labels }: { labels: MenuLabels }) {
           })}
         </section>
       )}
+
+      {/* Service list — the wines picked above, with bottle counts */}
+      {listRows.length > 0 && (
+        <section className="glass-card p-6">
+          <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
+            <div>
+              <h3 className="text-base font-semibold text-[color:var(--color-fg)]">{labels.listTitle}</h3>
+              <p className="text-xs text-[color:var(--color-fg-muted)] mt-1">{labels.listHint}</p>
+            </div>
+            <button type="button" onClick={() => window.print()} className="btn btn-primary text-sm">
+              <Printer className="size-4" strokeWidth={2.5} />
+              {labels.print}
+            </button>
+          </div>
+
+          <ul className="divide-y divide-[color:var(--color-border)]">
+            {listRows.map((r) => (
+              <li key={r.key} className="py-3 flex items-center gap-3 flex-wrap">
+                <div className="flex-1 min-w-[14rem]">
+                  <p className="text-[10px] uppercase tracking-[0.06em] text-[color:var(--color-fg-subtle)]">
+                    {labels.courseTypes[r.course.type]}
+                    {r.course.dish && <span className="normal-case tracking-normal italic"> — {r.course.dish}</span>}
+                  </p>
+                  <p className="text-sm font-semibold text-[color:var(--color-fg)]">
+                    {r.wine.producerName}
+                    {r.wine.cuveeName && <span className="font-normal"> · {r.wine.cuveeName}</span>}
+                    {r.wine.vintage && <span className="ml-1.5 font-mono font-normal">{r.wine.vintage}</span>}
+                  </p>
+                  <p className="text-[10px] text-[color:var(--color-fg-subtle)]">
+                    {r.wine.appellationName}
+                    {r.wine.inventoryQty > 0 && (
+                      <span
+                        className={`ml-2 font-mono ${
+                          r.bottles > r.wine.inventoryQty ? "text-[color:var(--color-magenta-400)] font-semibold" : ""
+                        }`}
+                      >
+                        {labels.fromCellar} ×{r.wine.inventoryQty}
+                      </span>
+                    )}
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-[color:var(--color-fg-muted)]">
+                  {labels.bottles}
+                  <input
+                    type="number"
+                    min={1}
+                    max={99}
+                    value={r.bottles}
+                    onChange={(e) => setBottles(r.key, Number.parseInt(e.target.value, 10))}
+                    className="w-16 px-2 py-1 rounded bg-[color:var(--color-input-bg)] border border-[color:var(--color-border)] text-sm font-mono text-[color:var(--color-fg)] focus:outline-none focus:border-[color:var(--color-magenta-400)]"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => toggleSelected(r.key)}
+                  className="p-1.5 rounded text-[color:var(--color-fg-muted)] hover:text-[color:var(--color-magenta-400)] hover:bg-[color:var(--color-primary-tint)] transition"
+                  title={labels.remove}
+                  aria-label={labels.remove}
+                >
+                  <Trash2 className="size-3.5" strokeWidth={2.5} />
+                </button>
+              </li>
+            ))}
+          </ul>
+
+          <p className="mt-3 text-sm text-right text-[color:var(--color-fg)]">
+            {labels.totalBottles}: <span className="font-mono font-semibold">{totalBottles}</span>
+          </p>
+        </section>
+      )}
+
+      {/* Print-only A4 sheet (see .print-sheet in globals.css) */}
+      {listRows.length > 0 &&
+        createPortal(
+          <div className="print-sheet" style={{ fontSize: `${printFontPt}pt` }}>
+            <h1>{labels.listTitle}</h1>
+            <p className="print-meta">
+              {new Date().toLocaleDateString()} · {labels.guests}: {guests}
+            </p>
+            <table>
+              <thead>
+                <tr>
+                  <th>{labels.courses}</th>
+                  <th>{labels.wine}</th>
+                  <th style={{ textAlign: "right", paddingRight: 0 }}>{labels.bottles}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {listRows.map((r) => (
+                  <tr key={r.key}>
+                    <td style={{ width: "30%" }}>
+                      {labels.courseTypes[r.course.type]}
+                      {r.course.dish && <div className="print-sub">{r.course.dish}</div>}
+                    </td>
+                    <td>
+                      <strong>{r.wine.producerName}</strong>
+                      {r.wine.cuveeName && <> · {r.wine.cuveeName}</>}
+                      {r.wine.vintage && <> {r.wine.vintage}</>}
+                      <div className="print-sub">{r.wine.appellationName}</div>
+                    </td>
+                    <td className="print-qty">{r.bottles}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td colSpan={2}>{labels.totalBottles}</td>
+                  <td className="print-qty">{totalBottles}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

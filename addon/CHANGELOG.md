@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.2 — 2026-12-16
+
+- Wine pairing: pick the wines you want, set the number of bottles, and print a one-page A4 service list
+
 ## 1.5.1 — 2026-12-16
 
 - Scrapers repaired after site changes: Millésima (FR + BE), Vente-à-la-Propriété, Belgium Wine Watchers; iDealwine login now renews its token mid-run

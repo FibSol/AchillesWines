@@ -11,6 +11,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Wine Spectator vintage chart** — ingested the public WS wallet-card PDF (updated Jan 2026) into `fact_vintage_rating` via `scripts/seed_ws_vintage_chart.mjs` + committed source data in `scripts/data/ws-vintage-chart-2026.json`. 130 region×vintage scores (/100) across 15 Achilles regions, mapped from WS buckets onto the canonical `dim_appellation.region` vocabulary (Left Bank → Médoc+Graves, Right Bank → Libournais, Tuscany cuvées → Toscane, etc.) with the WS sub-bucket preserved in `subregion`. Adds first-ever vintage coverage for La Rioja. New-World/no-overlap buckets are intentionally skipped (logged) to avoid floating heatmap cells; reuses the existing `wine_spectator` source and is idempotent (clears-then-reinserts by source). No PerimeterX bypass — the data comes from the open S3 PDF.
 ---
 
+## [1.5.2] — 2026-12-16
+
+### Added
+- **Wine pairing — printable service list.** Each suggested wine has an "Add to list" toggle; chosen wines appear in a service list with an editable bottle count (default: one bottle per six guests, rounded up), cellar stock (highlighted when the count exceeds it) and a total. "Print (A4)" prints only that list, black on white, on a single A4 page (type size shrinks as the list grows). i18n keys `menu.selectWine|selectedWine|listTitle|listHint|bottles|totalBottles|print|wine` in all 6 locales.
+
+---
+
 ## [1.5.1] — 2026-12-16
 
 ### Fixed
